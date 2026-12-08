@@ -4,9 +4,9 @@
 // connection. Network first for the app's own files, so a new version on
 // GitHub Pages shows up on the next launch; the cache is only a fallback.
 // Never touches requests to your Worker, Google or ntfy (other origins).
-const CACHE = 'recall-shell-v1.1.0';
+const CACHE = 'recall-shell-v1.2.0';
 const SHELL = [
-  './', 'index.html', 'css/styles.css', 'js/auth.js', 'js/app.js',
+  './', 'index.html', 'css/styles.css', 'js/appearance.js', 'js/auth.js', 'js/app.js',
   'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'apple-touch-icon.png',
 ];
 
