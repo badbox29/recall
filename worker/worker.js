@@ -12,6 +12,9 @@
  *   NTFY_SERVER        — Optional. Default ntfy server for new accounts (default https://ntfy.sh)
  *   NTFY_TOKEN         — Optional secret. Access token used for accounts on NTFY_SERVER
  *                        that haven't set their own (for a protected self-hosted server)
+ *   REGISTRATION_CODE  — Optional secret. When set, creating a new account needs this
+ *                        code (the "Invite code" field). Existing accounts are unaffected.
+ *                        Without it, anyone who learns the Worker URL can sign up.
  *
  * Bindings:
  *   RECALL_KV          — KV namespace: accounts, signing keys, rate limits
@@ -19,6 +22,10 @@
  *                        created automatically on first use.
  *
  * Cron Trigger: "* * * * *" (every minute) — sends reminders that are due.
+ *
+ * Signed requests cover METHOD, path + query, account id, timestamp and body
+ * hash, and each signature is accepted once (D1 table `nonces`), so a captured
+ * request can't be replayed or pointed at another endpoint.
  *
  * Account ids:
  *   google:{sub}  — Google accounts
@@ -135,6 +142,13 @@ function tooMany(rl, cors, msg = 'Too many requests — try again later') {
 
 // ── HMAC signing (mirrors js/auth.js exactly) ──────────────────────────────
 
+async function claimNonce(env, sig, ts) {
+  await ensureSchema(env);
+  const r = await env[DB_BINDING].prepare('INSERT OR IGNORE INTO nonces (sig, exp) VALUES (?, ?)')
+    .bind(sig, (Number.isFinite(ts) ? ts : Date.now()) + 6 * 60_000).run();
+  return !!(r.meta && r.meta.changes === 1);
+}
+
 async function deriveHmacKey(secret) {
   const enc    = new TextEncoder();
   const keyMat = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HKDF' }, false, ['deriveKey']);
@@ -146,7 +160,7 @@ async function deriveHmacKey(secret) {
   );
 }
 
-async function verifyHmac(request, secret, body, msgToken) {
+async function verifyHmac(request, secret, body, msgToken, env) {
   const timestamp = request.headers.get('X-Timestamp') || '';
   const signature = request.headers.get('X-Signature') || '';
   if (!timestamp || !signature) return { ok: false, reason: 'Missing HMAC headers' };
@@ -156,14 +170,33 @@ async function verifyHmac(request, secret, body, msgToken) {
   const enc      = new TextEncoder();
   const bodyHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(body || ''))))
     .map(b => b.toString(16).padStart(2, '0')).join('');
-  const message  = `${request.method.toUpperCase()}:${msgToken}:${timestamp}:${bodyHash}`;
+  const u        = new URL(request.url);
+  const message  = `${request.method.toUpperCase()}:${u.pathname}${u.search}:${msgToken}:${timestamp}:${bodyHash}`;
+  let valid = false;
   try {
     const key      = await deriveHmacKey(secret);
     const sigBytes = Uint8Array.from(atob(signature.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
-    const valid    = await crypto.subtle.verify('HMAC', key, sigBytes, enc.encode(message));
-    return valid ? { ok: true } : { ok: false, reason: 'Invalid signature' };
+    valid = await crypto.subtle.verify('HMAC', key, sigBytes, enc.encode(message));
   } catch { return { ok: false, reason: 'Verification error' }; }
+  if (!valid) return { ok: false, reason: 'Invalid signature' };
+  // One use per signature. Entries outlive the 5-minute window, then cron clears them.
+  if (!await claimNonce(env, signature, parseInt(timestamp, 10)))
+    return { ok: false, reason: 'Request already used (replay)' };
+  return { ok: true };
 }
+
+// ── Registration gate ──────────────────────────────────────────────────────
+
+const inviteRequired = env => !!(env.REGISTRATION_CODE && String(env.REGISTRATION_CODE).trim());
+function inviteOk(env, code) {
+  if (!inviteRequired(env)) return true;
+  return safeEqual(String(env.REGISTRATION_CODE).trim(), String(code || '').trim());
+}
+const needInvite = (cors, env, given) => respond({
+  error: given ? 'That invite code isn’t right.' : 'This Worker needs an invite code to create an account.',
+  needsInvite: true,
+}, 403, cors);
+const hasProfile = async (env, id) => (await env[KV_BINDING].get(`user:${id}:profile`, { type: 'text' })) !== null;
 
 // ── Write keys ─────────────────────────────────────────────────────────────
 // Google accounts: a random per-account secret minted after one verified
@@ -194,7 +227,7 @@ async function checkAuth(request, id, cors, body, env) {
     if (request.headers.get('X-Signature')) {
       const wkey = await getWriteKey(env, id);
       if (!wkey) return deny('No write key — sign in again');
-      const hmac = await verifyHmac(request, wkey, body, id);
+      const hmac = await verifyHmac(request, wkey, body, id, env);
       return hmac.ok ? { ok: true } : deny(`Auth failed: ${hmac.reason}`);
     }
     // Bearer fallback: the first read after sign-in, before this device has a write key.
@@ -210,7 +243,7 @@ async function checkAuth(request, id, cors, body, env) {
   if (isFingerprintId(id)) {
     const key = await getWriteKey(env, id);
     if (!key) return deny('Account not registered');
-    const hmac = await verifyHmac(request, key, body, id);
+    const hmac = await verifyHmac(request, key, body, id, env);
     return hmac.ok ? { ok: true } : deny(`Auth failed: ${hmac.reason}`);
   }
 
@@ -258,6 +291,7 @@ async function ensureSchema(env) {
   if (schemaReady) return;
   const db = env[DB_BINDING];
   if (!db) throw new Error('D1 binding RECALL_DB is missing');
+  // nonces is needed by every signed request, including the KV-only ones.
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS accounts (
       id TEXT PRIMARY KEY,
@@ -287,6 +321,8 @@ async function ensureSchema(env) {
       base TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS nonces (sig TEXT PRIMARY KEY, exp INTEGER NOT NULL)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_nonces_exp ON nonces(exp)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_reminders_account ON reminders(account_id)`),
   ]);
@@ -509,10 +545,6 @@ function publicReminder(r) {
 
 // ── Auth routes ────────────────────────────────────────────────────────────
 
-async function readIdToken(request) {
-  try { return (await request.json())?.idToken || null; } catch { return null; }
-}
-
 async function moveAccountKV(kv, from, to) {
   const fromPfx = `user:${from}:`, toPfx = `user:${to}:`;
   let cursor;
@@ -540,7 +572,7 @@ async function handleAuth(url, method, request, env, cors, ip) {
   const kv = env[KV_BINDING];
 
   if (url.pathname === '/auth/config' && method === 'GET') {
-    return respond({ googleClientId: env.GOOGLE_CLIENT_ID || '' }, 200, cors);
+    return respond({ googleClientId: env.GOOGLE_CLIENT_ID || '', inviteRequired: inviteRequired(env) }, 200, cors);
   }
 
   const isVerify = url.pathname === '/auth/verify';
@@ -551,7 +583,9 @@ async function handleAuth(url, method, request, env, cors, ip) {
   if (method !== 'POST') return null;
 
   if (['/auth/google', '/auth/verify', '/auth/writekey', '/auth/revokekeys'].includes(url.pathname)) {
-    const idToken = await readIdToken(request);
+    let reqBody = {};
+    try { reqBody = await request.json() || {}; } catch {}
+    const idToken = reqBody.idToken || null;
     if (!idToken) return respond({ error: 'idToken required' }, 400, cors);
     const p = await verifyGoogleJWT(idToken, env.GOOGLE_CLIENT_ID);
     if (!p) return respond({ ok: false, error: 'Invalid or expired Google token' }, 401, cors);
@@ -559,7 +593,13 @@ async function handleAuth(url, method, request, env, cors, ip) {
 
     if (url.pathname === '/auth/google')   return respond({ ok: true, kvKey: id, profile: p }, 200, cors);
     if (url.pathname === '/auth/verify')   return respond({ ok: true, profile: p }, 200, cors);
-    if (url.pathname === '/auth/writekey') return respond({ ok: true, writeKey: await mintWriteKey(env, id) }, 200, cors);
+    if (url.pathname === '/auth/writekey') {
+      // A brand-new Google account is admitted here (its first KV write), so
+      // this is where the invite code is checked for Google sign-ups.
+      if (inviteRequired(env) && !await getWriteKey(env, id) && !await hasProfile(env, id)
+          && !inviteOk(env, reqBody.registrationCode)) return needInvite(cors, env, reqBody.registrationCode);
+      return respond({ ok: true, writeKey: await mintWriteKey(env, id) }, 200, cors);
+    }
     await kv.delete(writeKeyId(id));
     return respond({ ok: true }, 200, cors);
   }
@@ -570,7 +610,7 @@ async function handleAuth(url, method, request, env, cors, ip) {
     const bodyText = await readBodyText(request);
     let body;
     try { body = JSON.parse(bodyText || ''); } catch { return respond({ error: 'Invalid JSON' }, 400, cors); }
-    const { accountId, authKey, legacyToken } = body || {};
+    const { accountId, authKey, legacyToken, registrationCode } = body || {};
     if (legacyToken !== undefined) return respond({ error: 'Unknown account' }, 400, cors);
     if (!isFingerprintId(accountId || '') || !/^[0-9a-f]{64}$/.test(authKey || ''))
       return respond({ error: 'Invalid accountId or authKey' }, 400, cors);
@@ -578,7 +618,10 @@ async function handleAuth(url, method, request, env, cors, ip) {
       return respond({ migrated: true, authMethod: 'google' }, 410, { ...cors, 'X-Account-Migrated': 'google' });
     const existing = await getWriteKey(env, accountId);
     if (existing && existing !== authKey) return respond({ error: 'Account already registered' }, 409, cors);
-    if (!existing) await kv.put(writeKeyId(accountId), authKey);
+    if (!existing) {
+      if (!inviteOk(env, registrationCode)) return needInvite(cors, env, registrationCode);
+      await kv.put(writeKeyId(accountId), authKey);
+    }
     return respond({ ok: true, moved: false }, 200, cors);
   }
 
@@ -598,7 +641,7 @@ async function handleAuth(url, method, request, env, cors, ip) {
     if (!p) return respond({ error: 'Invalid or expired Google token' }, 401, cors);
 
     const oldKey = await getWriteKey(env, oldId);
-    const hmac   = oldKey ? await verifyHmac(request, oldKey, bodyText, oldId) : { ok: false };
+    const hmac   = oldKey ? await verifyHmac(request, oldKey, bodyText, oldId, env) : { ok: false };
     if (!hmac.ok) return respond({ error: 'Cannot verify ownership of source account' }, 401, cors);
 
     const newId = `google:${p.sub}`;
@@ -669,9 +712,11 @@ async function handleStorage(request, env, pathname, cors) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return respond({ error: 'Body must be a JSON object' }, 400, cors);
     const auth = await checkAuth(request, id, cors, bodyText, env);
     if (!auth.ok) return auth.res;
+    if (inviteRequired(env) && !await hasProfile(env, id) && !inviteOk(env, parsed.registrationCode))
+      return needInvite(cors, env, parsed.registrationCode);
     const rl = await slidingLimit(env, `rl:w:${id}`, WRITE_RATE_LIMIT, 60);
     if (rl) return tooMany(rl, cors);
-    // Only harmless profile fields are kept; never a token or Worker URL.
+    // Only harmless profile fields are kept; never a token, Worker URL or invite code.
     const s = v => typeof v === 'string' ? v.slice(0, 100) : undefined;
     const profile = {
       authMethod: parsed.authMethod === 'google' ? 'google' : 'token',
@@ -699,6 +744,9 @@ async function handleApi(request, env, url, cors) {
   if (bodyText === null) return respond({ error: 'Invalid or oversized body' }, 400, cors);
   const auth = await checkAuth(request, id, cors, bodyText, env);
   if (!auth.ok) return auth.res;
+  // Only finished accounts (with a profile) may use the API. With an invite
+  // code set, that's what keeps strangers' half-made accounts out.
+  if (!await hasProfile(env, id)) return respond({ error: 'Account not set up on this Worker', notSetUp: true, needsInvite: inviteRequired(env) }, 403, cors);
   let body = {};
   if (bodyText) { try { body = JSON.parse(bodyText); } catch { return respond({ error: 'Invalid JSON' }, 400, cors); } }
 
@@ -931,8 +979,11 @@ async function runDue(env, now = Date.now()) {
     }
   }
 
-  // Once a day, drop one-off reminders sent more than SENT_KEEP_DAYS ago.
+  // Every 10 minutes, forget used signatures that can no longer be replayed.
   const d = new Date(now);
+  if (d.getUTCMinutes() % 10 === 0) await db.prepare('DELETE FROM nonces WHERE exp < ?').bind(now).run();
+
+  // Once a day, drop one-off reminders sent more than SENT_KEEP_DAYS ago.
   if (d.getUTCHours() === 9 && d.getUTCMinutes() === 0) {
     await db.prepare(`DELETE FROM reminders WHERE status = 'sent' AND sent_at < ?`).bind(now - SENT_KEEP_DAYS * 864e5).run();
   }
