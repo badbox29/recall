@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#23332f">
+  <title>Recall</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+  <!-- Google Identity Services. The client ID itself comes from the Worker (/auth/config). -->
+  <script src="https://accounts.google.com/gsi/client" async
+          onload="window.gisReady=true;window.dispatchEvent(new Event('gis-ready'))"></script>
+
+  <link rel="stylesheet" href="css/styles.css?v=1.0.0">
+</head>
+<body>
+
+<header class="band">
+  <div class="wrap">
+    <div class="top">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 48 48" width="44" height="44" aria-hidden="true">
+          <circle cx="24" cy="26" r="16" fill="none" stroke="currentColor" stroke-width="2.5"/>
+          <circle cx="24" cy="26" r="11.5" fill="none" stroke="currentColor" stroke-width="1" opacity=".55"/>
+          <path d="M24 17v9l6 4" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M11 10l-4 4M37 10l4 4" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+          <circle cx="24" cy="26" r="1.8" fill="currentColor"/>
+        </svg>
+        <div>
+          <h1>Recall</h1>
+          <div class="sub" id="sub">Remind me later</div>
+        </div>
+      </div>
+    </div>
+    <div class="navrow">
+      <nav aria-label="Views">
+        <button id="tabU" data-view="upcoming" type="button">Upcoming</button>
+        <button id="tabS" data-view="sent" type="button">Sent</button>
+      </nav>
+      <div class="navtools">
+        <button class="sync-pill" id="syncPill" type="button" title="Connection status"></button>
+        <button class="icon-btn" id="btnSettings" type="button" aria-label="Settings">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="banner" id="banner" hidden></div>
+
+<main class="wrap">
+  <form class="compose" id="compose" autocomplete="off">
+    <div class="compose-head">
+      <span class="compose-title" id="composeTitle">New reminder</span>
+      <button class="link-btn" id="composeCancel" type="button" hidden>Cancel edit</button>
+    </div>
+    <label class="sr" for="msg">Remind me to…</label>
+    <textarea id="msg" rows="2" maxlength="1000" placeholder="Remind me to… (e.g. share the dog video with the family)"></textarea>
+    <div class="link-row">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+      <label class="sr" for="link">Link (optional)</label>
+      <input id="link" type="url" inputmode="url" maxlength="2000" placeholder="Link to open from the notification (optional)">
+    </div>
+    <div class="when">
+      <div class="presets" id="presets" role="group" aria-label="Quick times"></div>
+      <div class="when-row">
+        <div class="form-group" style="margin:0">
+          <label class="form-label" for="when">When</label>
+          <input id="when" type="datetime-local" class="input">
+        </div>
+        <div class="form-group" style="margin:0">
+          <label class="form-label" for="repeat">Repeat</label>
+          <select id="repeat" class="input">
+            <option value="none">Doesn’t repeat</option>
+            <option value="daily">Every day</option>
+            <option value="weekdays">Weekdays</option>
+            <option value="weekly">Every week</option>
+            <option value="monthly">Every month</option>
+          </select>
+        </div>
+      </div>
+      <p class="when-hint" id="whenHint" aria-live="polite"></p>
+    </div>
+    <div class="compose-actions">
+      <button class="btn btn-primary" id="composeSubmit" type="submit">Schedule</button>
+    </div>
+  </form>
+
+  <section id="list" aria-live="polite"></section>
+</main>
+
+<div class="toast" id="toast" hidden role="status"><span id="toastMsg"></span><button id="toastUndo" type="button">Undo</button></div>
+
+<!-- ── Account setup wizard (filled in by js/auth.js) ─────────────── -->
+<div class="modal-overlay" id="modal-account-setup" role="dialog" aria-modal="true" aria-labelledby="account-setup-title">
+  <div class="modal modal-sm">
+    <div class="modal-header">
+      <h2 class="modal-title" id="account-setup-title"></h2>
+    </div>
+    <div class="modal-body" id="account-setup-body"></div>
+  </div>
+</div>
+
+<!-- ── Settings ───────────────────────────────────────────────────── -->
+<div class="modal-overlay" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <div class="modal modal-sm">
+    <div class="modal-header">
+      <h2 class="modal-title" id="settings-title">Settings</h2>
+      <button class="modal-close" type="button" data-close="modal-settings" aria-label="Close">✕</button>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Settings sections">
+      <button class="tab" role="tab" id="tab-general" aria-controls="panel-general" data-tab="general" type="button">Account</button>
+      <button class="tab" role="tab" id="tab-notify" aria-controls="panel-notify" data-tab="notify" type="button">Notifications</button>
+      <button class="tab" role="tab" id="tab-tools" aria-controls="panel-tools" data-tab="tools" type="button">Tools</button>
+    </div>
+    <div class="modal-body">
+
+     <div class="tab-panel" role="tabpanel" id="panel-general" aria-labelledby="tab-general" data-panel="general">
+      <section class="settings-section">
+        <div class="settings-section-header">
+          Account <span id="settings-auth-badge" class="auth-badge auth-badge-guest">Guest</span>
+        </div>
+
+        <div id="settings-guest-section">
+          <p class="f13 lh muted">Recall needs an account on your Worker to send reminders.</p>
+        </div>
+
+        <div id="settings-token-group" style="display:none;">
+          <div class="form-label">Sign-in token</div>
+          <p class="form-hint" style="margin-top:0">Use this to sign in on another device. Keep it somewhere safe — it’s the only way back to your reminders.</p>
+          <div class="row gap-8">
+            <code id="settings-token-display" class="token-box">—</code>
+            <button class="btn btn-outline btn-sm" id="settings-token-copy" type="button">Copy</button>
+          </div>
+        </div>
+
+        <div id="settings-google-info" style="display:none;"></div>
+
+        <div id="settings-worker-group" style="display:none;">
+          <div class="form-group" style="margin:0">
+            <label class="form-label" for="settings-worker-url">Worker URL</label>
+            <div class="row gap-8">
+              <input class="input" id="settings-worker-url" placeholder="https://your-worker.workers.dev" style="flex:1">
+              <button class="btn btn-outline btn-sm" id="settings-worker-save" type="button">Save</button>
+            </div>
+            <div class="form-hint">Your own Cloudflare Worker. Saved in this browser only — it isn’t in the app’s code and is never uploaded.</div>
+          </div>
+        </div>
+
+        <div id="settings-sync-controls" style="display:none;">
+          <div class="settings-row">
+            <div>
+              <div class="settings-row-label">Refresh</div>
+              <div class="settings-row-sub" id="settings-sync-info"></div>
+            </div>
+            <button class="btn btn-outline btn-sm" id="settings-sync-now" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div id="settings-upgrade-google" style="display:none;">
+          <button class="btn btn-ghost btn-sm" id="settings-upgrade-btn" type="button">Upgrade to Google sign-in →</button>
+        </div>
+
+        <div class="settings-actions">
+          <button class="btn btn-ghost btn-sm" id="settings-account-btn" type="button">Sign out / switch account</button>
+          <button class="btn btn-ghost btn-sm" id="settings-signout-all" type="button" style="display:none;">Sign out on all devices</button>
+        </div>
+      </section>
+     </div>
+
+     <div class="tab-panel" role="tabpanel" id="panel-notify" aria-labelledby="tab-notify" data-panel="notify" hidden>
+      <section class="settings-section">
+        <div class="settings-section-header">Your notification topic</div>
+        <p class="f13 lh muted" style="margin:0">Your Worker delivers reminders through <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a>. Install the ntfy app on your phone (and <a href="https://ntfy.sh/app" target="_blank" rel="noopener">ntfy.sh/app</a> on a computer, if you like), then subscribe to this topic.</p>
+        <div class="row gap-8">
+          <code class="token-box" id="nt-topic">—</code>
+          <button class="btn btn-outline btn-sm" id="nt-copy" type="button">Copy</button>
+        </div>
+        <div class="row gap-8 wrap-row">
+          <button class="btn btn-outline btn-sm" id="nt-qr-btn" type="button">Show QR for phone</button>
+          <a class="btn btn-ghost btn-sm" id="nt-open" href="#" target="_blank" rel="noopener">Open topic page ↗</a>
+          <a class="btn btn-ghost btn-sm" id="nt-app" href="#">Open in ntfy app</a>
+        </div>
+        <div class="qr" id="nt-qr" hidden></div>
+        <p class="form-hint" id="nt-server-note" style="margin:0"></p>
+        <p class="rem-msg" id="nt-msg" role="status"></p>
+        <div class="row gap-8">
+          <button class="btn btn-primary btn-sm" id="nt-test" type="button">Send test notification</button>
+        </div>
+      </section>
+
+      <details class="settings-section advanced">
+        <summary class="settings-section-header">Advanced</summary>
+        <div class="form-group" style="margin:0">
+          <label class="form-label" for="nt-server">ntfy server</label>
+          <input class="input" id="nt-server" placeholder="https://ntfy.sh" autocomplete="off" spellcheck="false">
+          <div class="form-hint">Leave blank for your Worker’s default. A self-hosted server must be reachable from Cloudflare over HTTPS.</div>
+        </div>
+        <div class="form-group" style="margin:0">
+          <label class="form-label" for="nt-token">Access token <span class="muted" style="font-weight:400">(optional)</span></label>
+          <input class="input input-mono" id="nt-token" type="password" autocomplete="off" placeholder="tk_…" spellcheck="false">
+          <div class="form-hint" id="nt-token-hint">For a protected topic or server. Stored on your Worker so it can send.</div>
+        </div>
+        <div class="row gap-8 wrap-row">
+          <button class="btn btn-outline btn-sm" id="nt-save" type="button">Save</button>
+          <button class="btn btn-ghost btn-sm red" id="nt-newtopic" type="button">Generate a new topic…</button>
+        </div>
+      </details>
+     </div>
+
+     <div class="tab-panel" role="tabpanel" id="panel-tools" aria-labelledby="tab-tools" data-panel="tools" hidden>
+      <section class="settings-section">
+        <div class="settings-section-header">“Remind me” bookmarklet</div>
+        <p class="f13 lh muted" style="margin:0">Drag this to your bookmarks bar. On any page, click it to open Recall in a small window with that page’s link filled in.</p>
+        <div><a class="bookmarklet" id="bookmarklet" href="#">⏰ Remind me</a></div>
+        <p class="form-hint" style="margin:0">Can’t drag? <button class="link-btn inline" id="bm-copy" type="button">Copy the bookmarklet code</button> and paste it as a new bookmark’s URL.</p>
+      </section>
+      <section class="settings-section">
+        <div class="settings-section-header">Share from your phone</div>
+        <p class="f13 lh muted" style="margin:0">On Android, open Recall in Chrome and choose <b>Add to Home screen</b> / <b>Install app</b>. Recall then shows up in the share menu, so you can share a link straight into a new reminder.</p>
+      </section>
+      <section class="settings-section">
+        <div class="settings-section-header">Your data</div>
+        <div class="settings-row">
+          <div>
+            <div class="settings-row-label">Download reminders</div>
+            <div class="settings-row-sub">Everything upcoming and recently sent, as JSON.</div>
+          </div>
+          <button class="btn btn-outline btn-sm" id="settings-download" type="button">Download</button>
+        </div>
+        <div class="settings-row">
+          <div>
+            <div class="settings-row-label">Delete account</div>
+            <div class="settings-row-sub">Removes every reminder and your sign-in from your Worker.</div>
+          </div>
+          <button class="btn btn-outline btn-sm red" id="settings-delete" type="button">Delete…</button>
+        </div>
+      </section>
+     </div>
+
+      <p class="f13 muted" id="app-version" style="margin:.75rem 0 0"></p>
+    </div>
+  </div>
+</div>
+
+<!-- ── Confirm dialog ─────────────────────────────────────────────── -->
+<div class="modal-overlay" id="modal-confirm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+  <div class="modal modal-sm">
+    <div class="modal-header"><h2 class="modal-title" id="confirm-title"></h2></div>
+    <div class="modal-body">
+      <p class="lh" id="confirm-msg" style="white-space:pre-line;margin-top:0"></p>
+      <div class="row gap-8" id="confirm-copy" style="display:none;margin-bottom:1rem">
+        <code class="token-box" id="confirm-copy-value"></code>
+        <button class="btn btn-outline btn-sm" id="confirm-copy-btn" type="button">Copy</button>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-ghost" id="confirm-cancel" type="button">Cancel</button>
+        <button class="btn btn-primary" id="confirm-ok" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="js/auth.js?v=1.0.0"></script>
+<script src="js/app.js?v=1.0.0"></script>
+</body>
+</html>
