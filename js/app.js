@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const APP_VERSION         = '1.0.0';
+const APP_VERSION         = '1.1.0';
 // The Worker URL is never built in. Each browser stores its own (entered in
 // the setup wizard or Settings), so anyone can run this page from the same
 // GitHub repo against their own private Worker.
@@ -75,6 +75,15 @@ function dayLabel(t) {
   return new Date(t).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) });
 }
 
+// ── Google sign-in readiness ──────────────────────────────────────
+// The auth module waits for a "gis-ready" event. Its docs fire that from an
+// inline onload attribute, which the page's CSP blocks, so it's wired here.
+(() => {
+  const ready = () => { window.gisReady = true; window.dispatchEvent(new Event('gis-ready')); };
+  if (window.google?.accounts?.id) ready();
+  else document.getElementById('gis-script')?.addEventListener('load', ready, { once: true });
+})();
+
 // ── State ─────────────────────────────────────────────────────────
 const App = {
   data: null,
@@ -132,25 +141,30 @@ async function ensureRegistered() {
   const r = await Auth.registerToken(App.data.userToken, { base: getWorkerUrl() });
   if (r.status === 410) { handleMigrated(); return false; }
   if (!r.ok) { App.lastMsg = r.error || (r.status ? `register: HTTP ${r.status}` : 'Couldn’t reach your Worker'); return false; }
+  // (the invite code is still needed for the profile write that follows)
   ls.set(REG_KEY, id);
   return true;
 }
 
-// Profile write — the auth module calls this when creating a token account.
+// Profile write — the auth module calls this when creating a token account,
+// and onSignedIn calls it for a new Google account. Creating the profile is
+// what finishes an account, so it carries the invite code if one was typed.
 async function pushToWorker() {
   const base = getWorkerUrl(), token = App.data?.userToken;
   if (!base || !token) return { ok: false, status: 0 };
-  if (!await ensureRegistered()) return { ok: false, status: 0 };
+  if (!await ensureRegistered()) return { ok: false, status: 0, error: App.lastMsg };
   try {
     const { authMethod, firstName, lastName, username } = App.data;
-    const body    = JSON.stringify({ authMethod, firstName, lastName, username });
-    const headers = await Auth._authHeaders('PUT', token, body);
-    const res = await fetch(`${base}/storage/${encodeURIComponent(await storageId())}/profile`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers }, body,
-    });
+    const code    = Auth.inviteCode?.() || '';
+    const body    = JSON.stringify({ authMethod, firstName, lastName, username, ...(code ? { registrationCode: code } : {}) });
+    const path    = `/storage/${encodeURIComponent(await storageId())}/profile`;
+    const headers = await Auth._authHeaders('PUT', token, body, path);
+    const res = await fetch(base + path, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers }, body });
     if (res.status === 410) handleMigrated();
-    return { ok: res.ok, status: res.status };
-  } catch { return { ok: false, status: 0 }; }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) Auth.clearInviteCode?.();
+    return { ok: res.ok, status: res.status, error: data.error, needsInvite: !!data.needsInvite };
+  } catch { return { ok: false, status: 0, error: 'Couldn’t reach your Worker.' }; }
 }
 
 async function api(method, path, obj) {
@@ -159,17 +173,18 @@ async function api(method, path, obj) {
   if (!await ensureRegistered()) throw new Error(App.lastMsg || 'Couldn’t reach your Worker.');
   const id   = await storageId();
   const body = obj ? JSON.stringify(obj) : '';
-  const headers = { ...(obj ? { 'Content-Type': 'application/json' } : {}), ...await Auth._authHeaders(method, token, body) };
+  const full = `/api/${encodeURIComponent(id)}${path}`;
+  const headers = { ...(obj ? { 'Content-Type': 'application/json' } : {}), ...await Auth._authHeaders(method, token, body, full) };
   let res;
   try {
-    res = await fetch(`${base}/api/${encodeURIComponent(id)}${path}`, { method, headers, body: obj ? body : undefined });
+    res = await fetch(base + full, { method, headers, body: obj ? body : undefined });
   } catch {
     if (App.conn !== 'session-expired') setConn('offline');
     throw new Error('Couldn’t reach your Worker — check your connection.');
   }
   const data = await res.json().catch(() => ({}));
   if (res.status === 410) { handleMigrated(); throw new Error('This account was moved to Google sign-in.'); }
-  if (res.status === 401 || res.status === 403) {
+  if ((res.status === 401 || res.status === 403) && !data.notSetUp && !data.needsInvite) {
     if (isToken()) ls.remove(REG_KEY);
     handleAuthFailure();
   }
@@ -690,7 +705,47 @@ function bookmarkletCode() {
 }
 function renderTools() {
   $('bookmarklet').href = bookmarkletCode();
+  $('ios-shortcut-url').textContent = `${appUrl()}?url=`;
+  renderInstall();
 }
+
+// ── Install as an app ─────────────────────────────────────────────
+// Android/desktop Chrome and Edge offer a real install prompt; iOS only
+// installs from the Share menu, so it gets steps instead.
+let installEvt = null;
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+function renderInstall() {
+  const box = $('install-box');
+  if (!box) return;
+  if (isStandalone()) {
+    box.innerHTML = `<p class="ok">✓ Running as an installed app.</p>
+      <p class="f13 lh muted">Reminders still arrive through the ntfy app — keep it installed and subscribed.</p>`;
+  } else if (installEvt) {
+    box.innerHTML = `<p class="f13 lh muted">Put Recall on your home screen or in your app list. It opens in its own window${/Android/i.test(navigator.userAgent) ? ' and joins the share menu' : ''}.</p>
+      <div><button class="btn btn-primary btn-sm" type="button" id="install-btn">Install Recall</button></div>`;
+  } else if (isIOS()) {
+    box.innerHTML = `<ol class="install-steps f13 lh muted">
+        <li>In Safari, tap the <b>Share</b> button (the square with the arrow).</li>
+        <li>Scroll down and tap <b>Add to Home Screen</b>, then <b>Add</b>.</li>
+        <li>Open Recall from its new icon and sign in there once — Home Screen apps keep their own storage.</li>
+      </ol>
+      <p class="f13 lh muted">On iOS 16.4 or later, Chrome and Edge can do this from their Share menu too.</p>`;
+  } else {
+    box.innerHTML = `<p class="f13 lh muted">In Chrome or Edge, use the install icon at the right of the address bar, or the menu → <b>Install Recall</b> / <b>Add to Home screen</b>. On Android Firefox: menu → <b>Install</b>.</p>`;
+  }
+}
+
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; renderInstall(); });
+window.addEventListener('appinstalled', () => { installEvt = null; renderInstall(); toast('Recall installed ✓'); });
+document.addEventListener('click', async e => {
+  if (!e.target.closest('#install-btn') || !installEvt) return;
+  const evt = installEvt;
+  installEvt = null;
+  try { evt.prompt(); await evt.userChoice; } catch {}
+  renderInstall();
+});
 
 async function switchAccount() {
   closeModal('modal-settings');
@@ -739,7 +794,16 @@ function onSignedIn(data, isNew) {
   // callback returns, and the write key can only be minted once it has.
   setTimeout(async () => {
     await Auth.ensureWriteKey();
-    if (isNew) await pushToWorker();
+    if (isNew) {
+      const pushed = await pushToWorker();
+      if (!pushed.ok && (pushed.needsInvite || Auth.lastInviteError?.())) {
+        // The Worker won't create this account without a valid invite code.
+        const why = pushed.error || Auth.lastInviteError();
+        resetDevice();
+        toast(why);
+        return;
+      }
+    }
     startTimers();
     Auth.startSessionWatch(() => handleAuthFailure());
     await refresh();
@@ -798,6 +862,8 @@ async function boot() {
     hmacSalt:          HMAC_SALT,
     accountSalt:       ACCOUNT_SALT,
     allowGuest:        false,
+    signPath:          true,     // the Worker binds every signature to its URL
+    askInviteCode:     true,     // "Invite code" field when creating an account
     storageKey:        STORAGE_KEY,
     storageAuthKey:    STORAGE_AUTH_KEY,
     storageDismissKey: STORAGE_DISMISS_KEY,

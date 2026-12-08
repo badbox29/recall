@@ -2,7 +2,8 @@
  * ============================================================
  * auth.js — Portable Authentication Module
  * (from Refectory via Rounds; Recall changes: configurable account-id
- *  salt, optional guest mode via allowGuest)
+ *  salt, optional guest mode via allowGuest, path-bound signatures via
+ *  signPath, invite codes via askInviteCode)
  * ============================================================
  *
  * Provides three account types for any web app:
@@ -101,6 +102,10 @@
  *   hmacSalt          string   — HKDF salt; must match the Worker's HMAC_SALT
  *   accountSalt       string   — account-id fingerprint salt; must match the Worker's ACCOUNT_SALT
  *   allowGuest        boolean  — show "Try as a guest" in the wizard (default true)
+ *   signPath          boolean  — include the request path + query in every
+ *                                signature (the Worker must expect it)
+ *   askInviteCode     boolean  — show an "Invite code" field when creating an
+ *                                account; sent with registration requests
  *   storageWriteKey   string   — localStorage key for the Google write key
  *   appName           string   — app name shown in wizard (default: 'the app')
  *   appEmoji          string   — emoji shown in welcome toast (default: '🎉')
@@ -148,7 +153,7 @@ const Auth = (() => {
 
   // `secret` signs; `token` names the account inside the signed message. They
   // are the same value for token accounts and differ for Google ones.
-  async function _signRequest(method, token, body, secret) {
+  async function _signRequest(method, token, body, secret, path = '') {
     const enc       = new TextEncoder();
     const timestamp = String(Date.now());
     // Text bodies hash as UTF-8; binary bodies (photo uploads) hash as-is.
@@ -158,7 +163,11 @@ const Auth = (() => {
     const bodyHash  = Array.from(
       new Uint8Array(await crypto.subtle.digest('SHA-256', bodyBytes))
     ).map(b => b.toString(16).padStart(2,'0')).join('');
-    const message  = `${method.toUpperCase()}:${token}:${timestamp}:${bodyHash}`;
+    // signPath binds the signature to one URL, so a captured request can't
+    // be replayed against a different endpoint or reminder.
+    const message  = C?.signPath
+      ? `${method.toUpperCase()}:${path}:${token}:${timestamp}:${bodyHash}`
+      : `${method.toUpperCase()}:${token}:${timestamp}:${bodyHash}`;
     const key      = await _deriveHmacKey(secret || token);
     const sigBytes = await crypto.subtle.sign('HMAC', key, enc.encode(message));
     const sig      = btoa(String.fromCharCode(...new Uint8Array(sigBytes)))
@@ -205,7 +214,8 @@ const Auth = (() => {
     if(!base || !token || token.startsWith('google:')) return { ok: false };
     const accountId = await accountIdFor(token);
     const authKey   = await authKeyFor(token);
-    const body      = JSON.stringify(legacy ? { accountId, authKey, legacyToken: token } : { accountId, authKey });
+    const body      = JSON.stringify(legacy ? { accountId, authKey, legacyToken: token }
+                                            : { accountId, authKey, ...(_inviteCode ? { registrationCode: _inviteCode } : {}) });
     const headers   = { 'Content-Type': 'application/json' };
     if(legacy) Object.assign(headers, await _signRequest('POST', token, body).catch(() => ({})));
     try {
@@ -216,9 +226,17 @@ const Auth = (() => {
   }
 
   // Headers for a token account, signed with its derived key.
-  async function _tokenHeaders(method, token, body) {
-    return _signRequest(method, await accountIdFor(token), body, await authKeyFor(token));
+  async function _tokenHeaders(method, token, body, path) {
+    return _signRequest(method, await accountIdFor(token), body, await authKeyFor(token), path);
   }
+
+  // ── Invite code ──────────────────────────────────────────────────
+  // Held in memory only, from the "Start fresh" form until the new account
+  // exists. A Worker with REGISTRATION_CODE set refuses new accounts without it.
+  let _inviteCode = '', _lastInviteError = '';
+  const inviteCode = () => _inviteCode;
+  const lastInviteError = () => _lastInviteError;
+  function clearInviteCode() { _inviteCode = ''; _lastInviteError = ''; }
 
   // ── Write key (Google accounts) ──────────────────────────────────
   // A per-account signing secret minted by the worker at sign-in. Writes are
@@ -253,10 +271,11 @@ const Auth = (() => {
       const res = await fetch(`${base}/auth/writekey`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ idToken }),
+        body:    JSON.stringify({ idToken, ...(_inviteCode ? { registrationCode: _inviteCode } : {}) }),
       });
       const data = await res.json();
       if(res.ok && data.writeKey) { setWriteKey(data.writeKey); return data.writeKey; }
+      if(data.needsInvite) _lastInviteError = data.error || 'This Worker needs an invite code to create an account.';
     } catch(e) { console.warn('[Auth] write key fetch failed:', e); }
     return '';
   }
@@ -281,18 +300,18 @@ const Auth = (() => {
   // for a worker request based on current account type.
   //   Google → HMAC signed with the write key, or Bearer if none yet
   //   Token  → HMAC signed with the token's derived auth key
-  async function _authHeaders(method, token, body) {
+  async function _authHeaders(method, token, body, path) {
     if(isGoogleAccount()) {
       const wkey = getWriteKey();
       if(wkey) {
-        try { return await _signRequest(method, token, body, wkey); } catch { /* fall through */ }
+        try { return await _signRequest(method, token, body, wkey, path); } catch { /* fall through */ }
       }
       // No key yet (first run after upgrade, or just revoked). Bearer still
       // works and the boot path will mint a key shortly.
       const idToken = store.get(C.storageAuthKey);
       return idToken ? { 'Authorization': `Bearer ${idToken}` } : {};
     }
-    try { return await _tokenHeaders(method, token, body); } catch { return {}; }
+    try { return await _tokenHeaders(method, token, body, path); } catch { return {}; }
   }
 
   // ── Token generation ─────────────────────────────────────────────
@@ -1186,7 +1205,7 @@ const Auth = (() => {
       const load = async () => {
         const id  = await accountIdFor(token);
         const res = await fetch(`${base}/storage/${encodeURIComponent(id)}/profile`, {
-          headers: await _tokenHeaders('GET', token, ''),
+          headers: await _tokenHeaders('GET', token, '', `/storage/${encodeURIComponent(id)}/profile`),
         });
         if(res.ok) { const j = await res.json(); return { remote: j.value ?? j }; }
         return { status: res.status };
@@ -1275,6 +1294,11 @@ const Auth = (() => {
                value="${_esc(d?.workerUrl || '')}"/>
         <div class="form-hint">Required for cross-device sync.</div>
       </div>
+      ${C.askInviteCode ? `<div class="form-group">
+        <label class="form-label">Invite code <span class="muted" style="font-size:.78rem;">(if your Worker needs one)</span></label>
+        <input class="input" id="auth-fresh-invite" autocomplete="off" spellcheck="false"
+               placeholder="From whoever runs the Worker" value="${_esc(_inviteCode)}"/>
+      </div>` : ''}
       <div id="auth-fresh-status"
            style="min-height:1.3rem;font-size:.82rem;color:var(--red,#c07070);margin-bottom:.5rem;">
       </div>
@@ -1302,6 +1326,8 @@ const Auth = (() => {
     function validate() {
       if(!workerInput.value.trim()) { statusEl.textContent = 'Please enter your Worker URL.'; return false; }
       statusEl.textContent = '';
+      _inviteCode = (document.getElementById('auth-fresh-invite')?.value || '').trim();
+      _lastInviteError = '';
       return true;
     }
 
@@ -1329,7 +1355,7 @@ const Auth = (() => {
       const ok = (pushed === true) || !!pushed?.ok;
       if(!ok) {
         statusEl.style.color = 'var(--red, #c07070)';
-        statusEl.textContent = 'Could not reach Worker URL — check it and try again.';
+        statusEl.textContent = pushed?.error || 'Could not reach Worker URL — check it and try again.';
         d.workerUrl = '';
         C.setData(d);
         return;
@@ -1502,7 +1528,7 @@ const Auth = (() => {
       const migrateBody = JSON.stringify({ idToken, oldId });
       // Sign as the token account directly — not _authHeaders, which checks
       // account type and could send Bearer if authMethod has changed.
-      const hmacHdrs    = await _tokenHeaders('POST', oldToken, migrateBody).catch(() => ({}));
+      const hmacHdrs    = await _tokenHeaders('POST', oldToken, migrateBody, '/auth/migrate').catch(() => ({}));
       statusEl.style.color = 'var(--gold2, #b8985a)';
       statusEl.textContent = 'Migrating account…';
 
@@ -1783,6 +1809,9 @@ const Auth = (() => {
     _authHeaders,           // build auth headers for worker requests (HMAC or Bearer)
     accountIdFor,           // storage id for a token (fingerprint) or Google account
     registerToken,          // register a token account's signing key (and move legacy data)
+    inviteCode,             // invite code typed in "Start fresh" (memory only)
+    lastInviteError,        // Worker's reason, if it refused a new account for lack of one
+    clearInviteCode,
   };
 
 })();
