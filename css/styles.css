@@ -252,3 +252,17 @@ details.advanced[open] > summary::before { transform: rotate(90deg); }
   .item .time small { white-space: normal; }
 }
 @media (max-width: 420px) { .tabs { margin-inline: 14px; } .tab { font-size: 13px; padding: 0 2px; } nav button { padding: 8px 8px; } }
+
+/* ── Install ─────────────────────────────────────────────────── */
+.install-box { display: grid; gap: 10px; }
+.install-box p { margin: 0; }
+.install-box .ok { color: var(--green); font-weight: 600; }
+.install-steps { margin: 0; padding-left: 1.2em; display: grid; gap: 4px; }
+details.howto { border: 1px solid var(--line); border-radius: 10px; padding: 0 12px; }
+details.howto > summary { cursor: pointer; font-weight: 600; font-size: 15px; min-height: 44px; display: flex; align-items: center; }
+details.howto[open] > summary { border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+details.howto ol { padding-left: 1.2em; }
+code.inline { font: 13px var(--mono); background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; overflow-wrap: anywhere; }
+
+/* Installed: no browser chrome above us, so the status bar sits on the band. */
+@media (display-mode: standalone) { header.band { padding-top: calc(14px + env(safe-area-inset-top)); } }
