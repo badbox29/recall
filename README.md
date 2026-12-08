@@ -20,7 +20,7 @@ No build tools, no npm, no framework. Static files on GitHub Pages and one Cloud
 - **Bookmarklet**: Settings → Tools has a **⏰ Remind me** button for your bookmarks bar. On any page it opens Recall in a small window with that page's link filled in, and closes itself after you schedule.
 - **Installable app** on Android, iPhone/iPad and desktop. It opens in its own window and still launches offline, showing the last list it loaded. On Android it joins the share menu. On iPhone, Settings → Tools has the steps for a "Remind me later" Shortcut that does the same job.
 - **Accounts**: a 128-bit token or Google sign-in, with a one-way token → Google upgrade. Same wizard and security model as Rounds. There's no guest mode: a guest can't have a Worker send anything.
-- Light and dark mode follow the system setting.
+- **Eight colourways** inspired by performance-car brands (Polestar, Ferrari, Porsche GT3 RS, BMW M, Mercedes-AMG, McLaren, Audi RS, Volvo Rally), each in light and dark. Choose under Settings → Look, along with Auto / Light / Dark. The choice is saved per browser.
 
 ---
 
@@ -34,6 +34,7 @@ recall/
 ├── icon.svg, icon-*.png, apple-touch-icon.png
 ├── css/styles.css
 ├── js/
+│   ├── appearance.js     # Colourway + light/dark, applied before first paint
 │   ├── auth.js           # Portable auth module (token / Google), from Rounds
 │   ├── app.js            # Compose, list, settings, Worker API
 │   └── vendor/qrcode.js  # QR generator (Kazuhiko Arase, MIT) — loaded only for the QR button
