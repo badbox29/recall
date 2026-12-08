@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const APP_VERSION         = '1.1.0';
+const APP_VERSION         = '1.2.0';
 // The Worker URL is never built in. Each browser stores its own (entered in
 // the setup wizard or Settings), so anyone can run this page from the same
 // GitHub repo against their own private Worker.
@@ -594,7 +594,7 @@ async function onListClick(e) {
 }
 
 // ── Settings ──────────────────────────────────────────────────────
-const SETTINGS_TABS = ['general', 'notify', 'tools'];
+const SETTINGS_TABS = ['general', 'notify', 'look', 'tools'];
 
 function renderAccountSection() {
   Auth.renderSettingsSection();
@@ -613,10 +613,22 @@ function setSettingsTab(name) {
   try { localStorage.setItem(TAB_KEY, name); } catch {}
   if (name === 'notify') renderNotify();
   if (name === 'tools') renderTools();
+  if (name === 'look') renderLook();
   document.querySelector('#modal-settings .modal-body').scrollTop = 0;
 }
 
+// The client ID is fetched at boot, but a new device has no Worker URL until
+// the setup wizard runs — so fetch it again whenever it's still missing.
+async function ensureGoogleClientId() {
+  if (!authConfig || authConfig.googleClientId || !getWorkerUrl()) return;
+  const id = await fetchGoogleClientId();
+  if (!id) return;
+  authConfig.googleClientId = id;
+  if ($('modal-settings').classList.contains('open')) renderAccountSection();
+}
+
 function openSettings(tab) {
+  ensureGoogleClientId();
   renderAccountSection();
   $('settings-worker-url').value = App.data.workerUrl || '';
   $('settings-signout-all').style.display = Auth.isGoogleAccount() ? '' : 'none';
@@ -709,6 +721,28 @@ function renderTools() {
   renderInstall();
 }
 
+// ── Look (colour scheme + light/dark) ─────────────────────────────
+// Each card wears its own scheme (data-scheme on the card), so it previews
+// the real colours in the current light/dark mode.
+function renderLook() {
+  if (!window.Appearance) return;
+  const cur = Appearance.read();
+  $('scheme-list').innerHTML = Appearance.SCHEMES.map(s => `
+    <button type="button" class="scheme-card" data-scheme="${esc(s.id)}" data-scheme-pick="${esc(s.id)}" aria-pressed="${s.id === cur.scheme}">
+      <span class="scheme-chips" aria-hidden="true"><span></span><span></span><span></span></span>
+      <span class="scheme-name">${esc(s.name)}</span>
+      <span class="scheme-tag">${esc(s.tag)}</span>
+    </button>`).join('');
+  document.querySelectorAll('[data-mode-pick]').forEach(b => b.setAttribute('aria-pressed', b.dataset.modePick === cur.mode));
+}
+document.addEventListener('click', e => {
+  const s = e.target.closest('[data-scheme-pick]');
+  if (s && window.Appearance) { Appearance.set({ scheme: s.dataset.schemePick }); return; }
+  const m = e.target.closest('[data-mode-pick]');
+  if (m && window.Appearance) Appearance.set({ mode: m.dataset.modePick });
+});
+window.addEventListener('appearance-change', () => { if (!$('panel-look').hidden) renderLook(); });
+
 // ── Install as an app ─────────────────────────────────────────────
 // Android/desktop Chrome and Edge offer a real install prompt; iOS only
 // installs from the Share menu, so it gets steps instead.
@@ -793,6 +827,7 @@ function onSignedIn(data, isNew) {
   // Deferred: auth.js stores the fresh Google ID token right after this
   // callback returns, and the write key can only be minted once it has.
   setTimeout(async () => {
+    ensureGoogleClientId();
     await Auth.ensureWriteKey();
     if (isNew) {
       const pushed = await pushToWorker();
