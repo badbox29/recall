@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const APP_VERSION         = '1.2.0';
+const APP_VERSION         = '1.3.1';
 // The Worker URL is never built in. Each browser stores its own (entered in
 // the setup wizard or Settings), so anyone can run this page from the same
 // GitHub repo against their own private Worker.
@@ -392,8 +392,45 @@ function renderLinkHint() {
   $('link').placeholder = has ? 'Using the link in your message' : 'Link to open from the notification (optional)';
 }
 
+// ── Folding the form (phones) ─────────────────────────────────────
+// Under 600px the form sits behind a "+ New reminder" bar. Desktop ignores
+// all of this: the CSS only hides things inside the phone media query.
+const narrow = matchMedia('(max-width: 600px)');
+const composeHasDraft = () => !!($('msg').value.trim() || $('link').value.trim() || $('when').value);
+
+function openCompose({ focus = 'msg' } = {}) {
+  $('compose').removeAttribute('data-collapsed');
+  $('composeOpen').setAttribute('aria-expanded', 'true');
+  renderComposeChrome();
+  renderList();
+  if (focus && narrow.matches) setTimeout(() => {
+    $('compose').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    (focus === 'when' ? $('presets').querySelector('.chip') : $('msg'))?.focus({ preventScroll: true });
+  }, 30);
+}
+
+function collapseCompose() {
+  $('compose').setAttribute('data-collapsed', '');
+  $('composeOpen').setAttribute('aria-expanded', 'false');
+  renderComposeChrome();
+  renderList();
+}
+
+// Close button, draft badge, and whether the link field is showing.
+function renderComposeChrome() {
+  const open = !$('compose').hasAttribute('data-collapsed');
+  const cancel = $('composeCancel');
+  cancel.hidden = !(App.editing || (narrow.matches && open));
+  cancel.textContent = App.editing ? 'Cancel edit' : 'Close';
+  $('composeDraft').hidden = open || !composeHasDraft();
+  const showLink = App.showLink || !!$('link').value.trim() || !!firstUrl($('msg').value);
+  if (showLink) $('linkRow').setAttribute('data-show', ''); else $('linkRow').removeAttribute('data-show');
+  $('addLink').hidden = showLink;
+}
+
 function resetCompose() {
   App.editing = null;
+  App.showLink = false;
   $('msg').value = ''; $('link').value = ''; $('when').value = ''; $('repeat').value = 'none';
   $('composeTitle').textContent = 'New reminder';
   $('composeSubmit').textContent = 'Schedule';
@@ -401,7 +438,7 @@ function resetCompose() {
   $('compose').classList.remove('editing');
   App.prefillTitle = '';
   $('msg').placeholder = 'Remind me to… (e.g. share the dog video with the family)';
-  renderPresets(); renderWhenHint(); renderLinkHint();
+  renderPresets(); renderWhenHint(); renderLinkHint(); renderComposeChrome();
 }
 
 function startEdit(r, { again = false } = {}) {
@@ -412,9 +449,9 @@ function startEdit(r, { again = false } = {}) {
   $('when').value = again ? '' : toLocalInput(new Date(r.dueAt));
   $('composeTitle').textContent = again ? 'Remind me again' : 'Edit reminder';
   $('composeSubmit').textContent = again ? 'Schedule' : 'Save changes';
-  $('composeCancel').hidden = false;
   $('compose').classList.add('editing');
   renderPresets(); renderWhenHint(); renderLinkHint();
+  openCompose({ focus: false });
   window.scrollTo({ top: 0, behavior: 'smooth' });
   (again ? $('presets').querySelector('.chip') : $('msg'))?.focus({ preventScroll: true });
 }
@@ -436,7 +473,8 @@ async function submitCompose(e) {
   if (!d) { toast('Pick when to be reminded.'); $('presets').querySelector('.chip')?.focus(); return; }
   if (repeat === 'none' && d.getTime() < Date.now() - 30_000) { toast('That time has already passed.'); return; }
 
-  const payload = { message, link, local: toLocalInput(d), tz: deviceTz(), repeat };
+  // appUrl: where tapping the notification takes you — this page.
+  const payload = { message, link, local: toLocalInput(d), tz: deviceTz(), repeat, appUrl: appUrl() };
   const btn = $('composeSubmit');
   btn.disabled = true;
   try {
@@ -448,6 +486,7 @@ async function submitCompose(e) {
     upsert(data.reminder);
     if (App.tab !== 'upcoming') setTab('upcoming');
     resetCompose();
+    collapseCompose();
     render();
     toast(`${editing ? 'Saved' : 'Scheduled'} — ${fmtFull(data.reminder.dueAt)}`);
     if (App.popup) setTimeout(() => window.close(), 1400);
@@ -521,7 +560,7 @@ function renderList() {
   } else if (App.tab === 'upcoming') {
     h += upcoming.length
       ? groupByDay(upcoming, 'dueAt').map(g => `<h2 class="day-head">${esc(g.label)}</h2><ol class="items">${g.items.map(r => itemHtml(r, 'upcoming')).join('')}</ol>`).join('')
-      : `<div class="empty-state"><strong>Nothing waiting</strong>Write a reminder above and pick a time. ${App.settings ? '' : 'Make sure your phone is subscribed — <button class="link-btn inline" type="button" data-act="notify">Settings → Notifications</button>.'}</div>`;
+      : `<div class="empty-state"><strong>Nothing waiting</strong>${narrow.matches && $('compose').hasAttribute('data-collapsed') ? '<button class="link-btn inline" type="button" data-act="compose">Create a reminder</button> and pick a time.' : 'Write a reminder above and pick a time.'} ${App.settings ? '' : 'Make sure your phone is subscribed — <button class="link-btn inline" type="button" data-act="notify">Settings → Notifications</button>.'}</div>`;
   } else {
     h = sent.length
       ? groupByDay(sent, 'sentAt').map(g => `<h2 class="day-head">${esc(g.label)}</h2><ol class="items">${g.items.map(r => itemHtml(r, 'sent')).join('')}</ol>`).join('')
@@ -550,6 +589,7 @@ async function onListClick(e) {
   const act = btn.dataset.act;
   if (act === 'setup') { Auth.showAccountSetup(); return; }
   if (act === 'notify') { openSettings('notify'); return; }
+  if (act === 'compose') { openCompose(); return; }
   const id = btn.closest('[data-id]')?.dataset.id;
   const r  = App.reminders.find(x => x.id === id);
   if (!r) return;
@@ -572,7 +612,7 @@ async function onListClick(e) {
     const canUndo = r.status !== 'sent' && (r.repeat !== 'none' || r.dueAt > Date.now() + 30_000);
     toast('Reminder deleted', canUndo ? async () => {
       try {
-        const { res, data } = await api('POST', '/reminders', { message: r.message, link: r.link, local: r.local, tz: r.tz, repeat: r.repeat });
+        const { res, data } = await api('POST', '/reminders', { message: r.message, link: r.link, local: r.local, tz: r.tz, repeat: r.repeat, appUrl: appUrl() });
         if (res.ok && data.reminder) { upsert(data.reminder); renderList(); toast('Restored ✓'); }
         else toast(data.error || 'Couldn’t restore it.');
       } catch (err) { toast(err.message); }
@@ -878,6 +918,7 @@ function readPrefill() {
   if (App.prefillTitle) $('msg').placeholder = `Remind me about: ${App.prefillTitle}`;
   try { history.replaceState(null, '', location.pathname + location.hash); } catch {}
   renderLinkHint();
+  openCompose({ focus: false });
   setTimeout(() => $('msg').focus(), 50);
 }
 
@@ -945,7 +986,15 @@ $('link').addEventListener('input', renderLinkHint);
 $('msg').addEventListener('keydown', e => {
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $('compose').requestSubmit(); }
 });
-$('composeCancel').addEventListener('click', resetCompose);
+// Cancel edit → clear the form. Close (phones) → fold it, keeping any draft.
+$('composeCancel').addEventListener('click', () => {
+  if (App.editing) { resetCompose(); collapseCompose(); }
+  else collapseCompose();
+});
+$('composeOpen').addEventListener('click', () => openCompose({ focus: composeHasDraft() ? false : 'msg' }));
+$('addLink').addEventListener('click', () => { App.showLink = true; renderComposeChrome(); $('link').focus(); });
+$('msg').addEventListener('input', renderComposeChrome);
+narrow.addEventListener?.('change', () => { renderComposeChrome(); renderList(); });
 $('list').addEventListener('click', onListClick);
 document.querySelector('nav').addEventListener('click', e => {
   const b = e.target.closest('button[data-view]');
@@ -1033,7 +1082,7 @@ $('nt-test').addEventListener('click', async () => {
   $('nt-test').disabled = true;
   ntMsg('Sending…');
   try {
-    const { res, data } = await api('POST', '/test', {});
+    const { res, data } = await api('POST', '/test', { appUrl: appUrl() });
     if (res.ok && data.ok) ntMsg('Test sent — check the ntfy app.', 'good');
     else ntMsg(data.error || `Couldn’t send (HTTP ${res.status}).`, 'bad');
   } catch (e) { ntMsg(e.message, 'bad'); }
