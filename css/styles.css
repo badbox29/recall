@@ -386,3 +386,35 @@ code.inline { font: 13px var(--mono); background: var(--soft); border: 1px solid
 .seg { display: inline-flex; background: var(--soft); border: 1px solid var(--line); border-radius: 999px; padding: 3px; gap: 2px; }
 .seg button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 999px; background: transparent; color: var(--muted); font: 600 14px var(--sans); cursor: pointer; }
 .seg button[aria-pressed="true"] { background: var(--fill); color: var(--on-fill); }
+
+/* ── Compose on phones: folded behind a bar, tighter when open ───── */
+.compose-bar, .add-link { display: none; }
+@media (max-width: 600px) {
+  .compose-bar {
+    display: flex; align-items: center; gap: 10px; width: 100%; margin: 16px 0 18px;
+    min-height: 54px; padding: 0 16px; border-radius: 14px; cursor: pointer;
+    background: var(--paper); color: var(--ink); border: 1.5px solid var(--line);
+    font: 600 17px var(--sans); text-align: left;
+  }
+  .compose-bar:active { border-color: var(--fill); }
+  .compose-bar-plus {
+    width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; flex: none;
+    background: var(--fill); color: var(--on-fill); font-size: 18px; font-weight: 700; line-height: 1;
+  }
+  .compose-bar-draft { margin-left: auto; font: 500 13px var(--sans); color: var(--accent); }
+  .compose-bar[aria-expanded="true"] { display: none; }
+  .compose[data-collapsed] { display: none; }
+  .compose { margin-top: 16px; }
+
+  /* Link field waits behind "+ Add link" unless there's a link to show. */
+  .link-row:not([data-show]) { display: none; }
+  .add-link { display: inline-flex; justify-self: start; margin: -2px 0 -4px; }
+  .add-link[hidden] { display: none; }
+
+  /* Quick times: one row that scrolls sideways. */
+  .presets { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 -16px; padding: 2px 16px;
+    scroll-padding-inline: 16px; -webkit-overflow-scrolling: touch; }
+  .presets::-webkit-scrollbar { display: none; }
+  .chip { flex: none; }
+  .when-row { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+}
